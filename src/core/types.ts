@@ -54,6 +54,7 @@ export interface DownloadOptions {
   outputDir?: string;
   customFilename?: string;
   downloadId?: string;
+  signal?: AbortSignal;
   onProgress?: (event: DownloadProgressEvent) => void;
 }
 

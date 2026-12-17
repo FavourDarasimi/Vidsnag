@@ -9,8 +9,11 @@
   },
   "scripts": {
     "dev": "next dev",
-    "build": "next build && npm run build:cli",
+    "build": "next build && npm run build:cli && npm run build:backend",
     "build:cli": "tsup",
+    "build:backend": "tsup --config tsup.backend.config.ts",
+    "start:backend": "node dist/server/index.js",
+    "test": "tsx --test src/core/concurrency.test.ts src/core/validate.test.ts src/server/security.test.ts",
     "start": "next start",
     "cli": "tsx src/cli/index.ts",
     "lint": "next lint"
@@ -25,9 +28,13 @@
   "author": "",
   "license": "MIT",
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.1192.0",
+    "@aws-sdk/lib-storage": "^3.1192.0",
+    "@aws-sdk/s3-request-presigner": "^3.1192.0",
     "cli-progress": "^3.12.0",
     "clsx": "^2.1.1",
     "commander": "^15.1.0",
+    "grammy": "^1.48.0",
     "lucide-react": "^1.77.0",
     "next": "^14.2.35",
     "picocolors": "^1.1.1",

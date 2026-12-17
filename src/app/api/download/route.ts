@@ -1,35 +1,66 @@
 import { NextRequest, NextResponse } from 'next/server';
-import crypto from 'crypto';
+import crypto from 'node:crypto';
 import {
-  downloadVideo,
-  downloadOptionsSchema,
-  downloadQueue,
   apiRateLimiter,
   cleanupOldDownloads,
+  downloadOptionsSchema,
+  downloadQueue,
+  downloadVideo,
 } from '@/core';
+import { createBackendHeaders, getBackendBaseUrl } from '@/server/backend-client';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 export async function POST(req: NextRequest) {
+  if (!process.env.PXXL_API_URL && !process.env.NEXT_PUBLIC_BACKEND_URL) {
+    return startLocalDownload(req);
+  }
+
+  try {
+    const response = await fetch(`${getBackendBaseUrl()}/api/download`, {
+      method: 'POST',
+      headers: createBackendHeaders({ 'Content-Type': 'application/json' }),
+      body: await req.text(),
+      signal: req.signal,
+      cache: 'no-store',
+    });
+    return new Response(response.body, {
+      status: response.status,
+      headers: {
+        'Content-Type': response.headers.get('Content-Type') || 'application/json; charset=utf-8',
+        'Cache-Control': response.headers.get('Cache-Control') || 'no-store',
+        'X-Accel-Buffering': 'no',
+      },
+    });
+  } catch (error: unknown) {
+    console.error('[download] Could not reach the Pxxl backend:', error);
+    return NextResponse.json(
+      { error: 'The downloader backend could not be reached.' },
+      { status: 503 }
+    );
+  }
+}
+
+async function startLocalDownload(req: NextRequest): Promise<Response> {
   const clientIp =
     req.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
     req.headers.get('x-real-ip') ||
     '127.0.0.1';
-
-  // 1. Rate Limiting Check
   const rateLimit = apiRateLimiter.check(clientIp);
   if (!rateLimit.allowed) {
     return NextResponse.json(
-      {
-        error: `Rate limit reached. Please wait ${Math.ceil(rateLimit.resetMs / 1000)}s.`,
-      },
+      { error: `Rate limit reached. Please wait ${Math.ceil(rateLimit.resetMs / 1000)}s.` },
       { status: 429 }
     );
   }
 
-  // 2. Parse and validate payload
-  const body = await req.json().catch(() => null);
+  let body: unknown;
+  try {
+    body = await req.json();
+  } catch {
+    return NextResponse.json({ error: 'Request body must be valid JSON.' }, { status: 400 });
+  }
   const parsed = downloadOptionsSchema.safeParse(body);
   if (!parsed.success) {
     return NextResponse.json(
@@ -40,28 +71,21 @@ export async function POST(req: NextRequest) {
 
   const { url, format, quality } = parsed.data;
   const downloadId = crypto.randomUUID();
-
-  // Run periodic cleanup in the background
   cleanupOldDownloads();
-
   const textEncoder = new TextEncoder();
+  const abortController = new AbortController();
+  req.signal.addEventListener('abort', () => abortController.abort(), { once: true });
 
-  // 3. Stream response via Server-Sent Events (SSE)
   const stream = new ReadableStream({
     async start(controller) {
-      let releaseSlot: (() => void) | null = null;
-
+      let releaseSlot: (() => void) | undefined;
       const sendEvent = (event: string, data: Record<string, unknown>) => {
-        try {
-          const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
-          controller.enqueue(textEncoder.encode(payload));
-        } catch {
-          // Client disconnected
+        if (!abortController.signal.aborted) {
+          controller.enqueue(textEncoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
         }
       };
 
       try {
-        // Concurrency Control: Notify client if waiting in queue
         if (downloadQueue.active >= downloadQueue.max) {
           sendEvent('progress', {
             downloadId,
@@ -73,27 +97,15 @@ export async function POST(req: NextRequest) {
           });
         }
 
-        releaseSlot = await downloadQueue.acquire();
-
-        sendEvent('progress', {
-          downloadId,
-          status: 'starting',
-          percent: 0,
-          speed: '',
-          eta: '',
-          message: 'Connecting to media server...',
-        });
-
+        releaseSlot = await downloadQueue.acquire(abortController.signal);
         const result = await downloadVideo({
           url,
           format,
           quality,
           downloadId,
-          onProgress: (event) => {
-            sendEvent('progress', { ...event });
-          },
+          signal: abortController.signal,
+          onProgress: (event) => sendEvent('progress', { ...event }),
         });
-
         sendEvent('complete', {
           downloadId,
           filename: result.filename,
@@ -101,22 +113,20 @@ export async function POST(req: NextRequest) {
           mimeType: result.mimeType,
           downloadUrl: `/api/files/${downloadId}`,
         });
-      } catch (err: unknown) {
-        const message = err instanceof Error ? err.message : String(err);
-        sendEvent('error', {
-          downloadId,
-          message,
-        });
+      } catch (error: unknown) {
+        if (!abortController.signal.aborted) {
+          sendEvent('error', {
+            downloadId,
+            message: error instanceof Error ? error.message : 'Download failed.',
+          });
+        }
       } finally {
-        if (releaseSlot) {
-          releaseSlot();
-        }
-        try {
-          controller.close();
-        } catch {
-          // ignore if already closed
-        }
+        releaseSlot?.();
+        if (!abortController.signal.aborted) controller.close();
       }
+    },
+    cancel() {
+      abortController.abort();
     },
   });
 
@@ -125,7 +135,7 @@ export async function POST(req: NextRequest) {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache, no-transform, no-store',
       Connection: 'keep-alive',
-      'X-Accel-Buffering': 'no', // Disable nginx buffering if proxied
+      'X-Accel-Buffering': 'no',
     },
   });
 }

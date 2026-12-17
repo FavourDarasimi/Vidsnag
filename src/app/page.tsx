@@ -32,8 +32,16 @@ interface DownloadProgress {
   filename?: string;
   downloadId?: string;
   downloadUrl?: string;
+  message?: string;
   error?: string;
 }
+
+interface BackendToken {
+  value: string;
+  expiresAt: number;
+}
+
+const backendBaseUrl = process.env.NEXT_PUBLIC_BACKEND_URL?.replace(/\/+$/, '');
 
 export default function HomePage() {
   const [url, setUrl] = useState('');
@@ -64,6 +72,7 @@ export default function HomePage() {
   } | null>(null);
 
   const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
+  const backendTokenRef = useRef<BackendToken | null>(null);
 
   const handleCopy = (cmd: string, idx: number) => {
     if (typeof navigator !== 'undefined' && navigator.clipboard) {
@@ -75,6 +84,25 @@ export default function HomePage() {
 
   const abortControllerRef = useRef<AbortController | null>(null);
 
+  const getBackendToken = async () => {
+    const cachedToken = backendTokenRef.current;
+    if (cachedToken && cachedToken.expiresAt > Math.floor(Date.now() / 1000) + 30) {
+      return cachedToken.value;
+    }
+
+    const response = await fetch('/api/backend-token', {
+      method: 'POST',
+      cache: 'no-store',
+    });
+    const data = await response.json();
+    if (!response.ok || typeof data.token !== 'string' || typeof data.expiresAt !== 'number') {
+      throw new Error(data.error || 'Could not authorize the downloader backend.');
+    }
+
+    backendTokenRef.current = { value: data.token, expiresAt: data.expiresAt };
+    return data.token as string;
+  };
+
   useEffect(() => {
     // Check system health
     fetch('/api/health')
@@ -84,10 +112,16 @@ export default function HomePage() {
           healthy: data.status === 'healthy',
           ytDlp: data.dependencies?.ytDlp?.available ?? true,
           ffmpeg: data.dependencies?.ffmpeg?.available ?? true,
+          message: typeof data.message === 'string' ? data.message : undefined,
         });
       })
-      .catch(() => {
-        // Non-critical
+      .catch((error: unknown) => {
+        setSysHealth({
+          healthy: false,
+          ytDlp: false,
+          ffmpeg: false,
+          message: error instanceof Error ? error.message : 'The downloader backend could not be reached.',
+        });
       });
   }, []);
 
@@ -151,19 +185,31 @@ export default function HomePage() {
     abortControllerRef.current = new AbortController();
 
     try {
-      const response = await fetch('/api/download', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          url: targetUrl,
-          format: selectedFormat,
-          quality: selectedQuality,
-        }),
-        signal: abortControllerRef.current.signal,
-      });
+      const token = backendBaseUrl ? await getBackendToken() : null;
+      const response = await fetch(
+        backendBaseUrl ? `${backendBaseUrl}/api/download` : '/api/download',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify({
+            url: targetUrl,
+            format: selectedFormat,
+            quality: selectedQuality,
+          }),
+          signal: abortControllerRef.current.signal,
+        }
+      );
 
       if (!response.ok) {
-        const errJson = await response.json().catch(() => ({}));
+        let errJson: { error?: string } = {};
+        try {
+          errJson = await response.json();
+        } catch {
+          throw new Error(`Download request failed (${response.status}); the backend returned an invalid response.`);
+        }
         throw new Error(errJson.error || `Download request failed (${response.status})`);
       }
 
@@ -213,9 +259,16 @@ export default function HomePage() {
                 downloadedBytes: data.downloadedBytes || prev.downloadedBytes,
                 totalBytes: data.totalBytes || prev.totalBytes,
                 downloadId: data.downloadId || prev.downloadId,
+                message: typeof data.message === 'string' ? data.message : prev.message,
               }));
             } else if (eventType === 'complete') {
-              const downloadUrl = `/api/files/${data.downloadId}`;
+              if (typeof data.downloadUrl !== 'string') {
+                throw new Error('The backend did not provide a download link.');
+              }
+              const downloadUrl = new URL(
+                data.downloadUrl,
+                backendBaseUrl ? `${backendBaseUrl}/` : window.location.origin
+              ).toString();
               setDownloadProgress({
                 status: 'completed',
                 percent: 100,
@@ -234,13 +287,14 @@ export default function HomePage() {
                 error: data.message || 'An error occurred during download.',
               }));
             }
-          } catch {
-            // ignore JSON parse issue for fragmented chunks
+          } catch (err: unknown) {
+            const message = err instanceof Error ? err.message : 'The backend sent an invalid progress event.';
+            setDownloadProgress((prev) => ({ ...prev, status: 'error', error: message }));
           }
         }
       }
     } catch (err: unknown) {
-      if ((err as Error).name === 'AbortError') return;
+      if (err instanceof Error && err.name === 'AbortError') return;
       const message = err instanceof Error ? err.message : 'Download failed.';
       setDownloadProgress((prev) => ({
         ...prev,
@@ -280,10 +334,19 @@ export default function HomePage() {
           <div className="p-4 rounded-xl border border-amber-500/30 bg-amber-500/10 text-amber-200 flex items-start space-x-3">
             <ShieldAlert className="w-5 h-5 flex-shrink-0 mt-0.5 text-amber-500" />
             <div className="text-sm">
-              <span className="font-semibold">Tool dependencies missing:</span>{' '}
-              {!sysHealth.ytDlp && 'yt-dlp is not found. '}
-              {!sysHealth.ffmpeg && 'ffmpeg is not found. '}
-              Please ensure yt-dlp and ffmpeg are installed on the host system to allow downloading and media conversion.
+              {sysHealth.message ? (
+                <>
+                  <span className="font-semibold">Downloader backend unavailable:</span>{' '}
+                  {sysHealth.message}
+                </>
+              ) : (
+                <>
+                  <span className="font-semibold">Tool dependencies missing:</span>{' '}
+                  {!sysHealth.ytDlp && 'yt-dlp is not found. '}
+                  {!sysHealth.ffmpeg && 'ffmpeg is not found. '}
+                  Please ensure yt-dlp and ffmpeg are installed on the host system to allow downloading and media conversion.
+                </>
+              )}
             </div>
           </div>
         )}
@@ -585,7 +648,7 @@ export default function HomePage() {
                   <Loader2 className="w-5 h-5 text-orange-500 animate-spin" />
                 )}
                 <span className="font-semibold text-sm sm:text-base">
-                  {downloadProgress.status === 'starting' && 'Connecting to server...'}
+                  {downloadProgress.status === 'starting' && (downloadProgress.message || 'Connecting to server...')}
                   {downloadProgress.status === 'downloading' && 'Downloading stream...'}
                   {downloadProgress.status === 'processing' && 'Processing & merging audio/video...'}
                   {downloadProgress.status === 'completed' && 'Download Complete!'}

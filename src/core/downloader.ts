@@ -146,6 +146,27 @@ export async function downloadVideo(options: DownloadOptions): Promise<DownloadR
     let stderrBuffer = '';
     let finalFilePath: string | null = null;
     let lastPercent = 0;
+    let settled = false;
+
+    const rejectOnce = (error: Error) => {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    };
+
+    const removeAbortListener = () => {
+      options.signal?.removeEventListener('abort', abortDownload);
+    };
+
+    const abortDownload = () => {
+      child.kill('SIGTERM');
+    };
+
+    if (options.signal?.aborted) {
+      child.kill('SIGTERM');
+    } else {
+      options.signal?.addEventListener('abort', abortDownload, { once: true });
+    }
 
     const parseProgressLine = (line: string) => {
       const trimmed = line.trim();
@@ -225,11 +246,18 @@ export async function downloadVideo(options: DownloadOptions): Promise<DownloadR
     });
 
     child.on('error', (err) => {
+      removeAbortListener();
       emitProgress('error', 0, '', '', 0, 0, undefined, err.message);
-      reject(new Error(`Failed to execute yt-dlp: ${err.message}`));
+      rejectOnce(new Error(`Failed to execute yt-dlp: ${err.message}`));
     });
 
     child.on('close', (code) => {
+      removeAbortListener();
+      if (options.signal?.aborted) {
+        rejectOnce(new DOMException('The operation was aborted.', 'AbortError'));
+        return;
+      }
+
       // Process remaining buffer
       if (stdoutBuffer.trim()) {
         parseProgressLine(stdoutBuffer);
@@ -239,7 +267,7 @@ export async function downloadVideo(options: DownloadOptions): Promise<DownloadR
         const errMsg = stderrBuffer.trim() || `Download process exited with code ${code}`;
         const cleanMsg = errMsg.split('\n').filter((l) => l.startsWith('ERROR:') || l.includes('Error'))[0] || errMsg.split('\n')[0];
         emitProgress('error', 0, '', '', 0, 0, undefined, cleanMsg);
-        reject(new Error(cleanMsg.replace(/^ERROR:\s*/, '')));
+        rejectOnce(new Error(cleanMsg.replace(/^ERROR:\s*/, '')));
         return;
       }
 
@@ -259,7 +287,7 @@ export async function downloadVideo(options: DownloadOptions): Promise<DownloadR
       if (!finalFilePath || !fs.existsSync(finalFilePath)) {
         const err = 'Downloaded file could not be located in output directory.';
         emitProgress('error', 0, '', '', 0, 0, undefined, err);
-        reject(new Error(err));
+        rejectOnce(new Error(err));
         return;
       }
 
@@ -269,6 +297,7 @@ export async function downloadVideo(options: DownloadOptions): Promise<DownloadR
 
       emitProgress('completed', 100, '', '', stats.size, stats.size, filename);
 
+      settled = true;
       resolve({
         downloadId,
         filePath: finalFilePath,

@@ -73,6 +73,63 @@ Launch the web interface from the terminal:
 vidsnag serve
 ```
 
+### Private Telegram bot with Vercel and Pxxl
+
+The web UI can stay on Vercel while a Pxxl service runs `yt-dlp`, `ffmpeg`, the Telegram bot, and the download API. The browser streams progress directly from Pxxl, avoiding Vercel's serverless function duration limit.
+
+#### 1. Create the required accounts and credentials
+
+- Create a Telegram bot with [BotFather](https://t.me/BotFather) and keep its bot token private.
+- Get your numeric Telegram user ID; the bot only responds to that ID in private chats.
+- Create a **private** Cloudflare R2 bucket and a scoped S3 access key with list, read, write, and delete permissions.
+- Generate a shared backend secret, for example with `openssl rand -base64 32`. Set the same value in Vercel and Pxxl.
+
+#### 2. Deploy the backend to Pxxl
+
+Deploy this repository as a Docker project using [Dockerfile.backend](./Dockerfile.backend). If Pxxl's Git deploy only detects a file named `Dockerfile`, select or upload the contents of `Dockerfile.backend` in the project's Dockerfile source settings. Configure port `3000`, health-check path `/health`, and exactly one service instance; Telegram long polling and the in-memory download queue are single-instance.
+
+Set these Pxxl service variables:
+
+| Variable | Value |
+|---|---|
+| `TELEGRAM_BOT_TOKEN` | Token from BotFather |
+| `TELEGRAM_OWNER_ID` | Your numeric Telegram user ID |
+| `BACKEND_AUTH_SECRET` | The generated shared secret |
+| `WEB_ORIGIN` | Exact public Vercel origin, e.g. `https://your-site.vercel.app` |
+| `R2_ACCOUNT_ID` | Cloudflare account ID |
+| `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` | R2 S3 access key pair |
+| `R2_BUCKET` | Private bucket name |
+| `R2_RETENTION_HOURS` | `3` |
+| `FILE_RETENTION_HOURS` | `3` |
+| `MAX_CONCURRENT` | `1` |
+
+Wait for the Pxxl service to deploy and copy its HTTPS URL.
+
+#### 3. Configure the Vercel website
+
+Set these Vercel environment variables and redeploy:
+
+| Variable | Value |
+|---|---|
+| `WEBSITE_USERNAME` | Optional; defaults to `vidsnag` |
+| `WEBSITE_PASSWORD` | A strong, unique password for the website and its API |
+| `WEB_ORIGIN` | Exact Vercel origin, matching the Pxxl value |
+| `NEXT_PUBLIC_BACKEND_URL` | Pxxl service HTTPS URL (used by the browser for live downloads) |
+| `PXXL_API_URL` | Same Pxxl URL (used by Vercel API routes) |
+| `BACKEND_AUTH_SECRET` | Same shared secret configured on Pxxl |
+
+The site uses HTTP Basic Authentication, so the browser prompts for the username and password. Missing `WEBSITE_PASSWORD` blocks production requests rather than leaving the site public.
+
+#### How downloads are delivered
+
+- Choose MP4, WebM, or MP3 and a quality after the bot shows media details.
+- Progress is shown by updating one Telegram message. The backend runs one download at a time and queues others.
+- Files within Telegram's upload limit are sent directly. Larger files go to a private R2 object and get a signed link that expires after three hours; the backend also deletes expired R2 objects periodically.
+- R2's free allowance is limited (currently 10 GB-month storage and request quotas); excess usage may be billed. Pxxl Free is also constrained to 0.5 vCPU, 0.5 GB RAM, and 50 GiB monthly outbound bandwidth. Upgrade if those limits cause failed processing or are exceeded.
+- Telegram long polling requires the Pxxl service to stay running. Confirm the Free plan's idle/always-on behavior with Pxxl before relying on 24/7 availability; when the service is stopped, the bot and periodic R2 cleanup pause. Signed links still expire on schedule, and expired objects are cleaned up after the service restarts.
+
+Never commit bot tokens, passwords, R2 keys, or the shared backend secret. The variable names are listed in [.env.example](./.env.example).
+
 ## Features
 
 - **Dual interface**: Use the sleek web dashboard or the fast CLI, both backed by the same core engine.

@@ -27,7 +27,8 @@ export const formatSchema = z
 
 // Supported quality levels
 export const qualitySchema = z
-  .enum(['best', '2160p', '1440p', '1080p', '720p', '480p', '360p', '240p', '144p'])
+  .string()
+  .regex(/^(?:best|[1-9]\d{0,3}p)$/, 'Quality must be best or a resolution such as 720p')
   .default('best');
 
 // Validation schema for download request options
