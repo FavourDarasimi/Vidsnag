@@ -10,6 +10,7 @@ RUN npm prune --omit=dev
 FROM node:20-bookworm-slim AS runtime
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3 \
     ffmpeg \
     curl \
     ca-certificates \
